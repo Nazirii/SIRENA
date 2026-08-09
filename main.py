@@ -14,7 +14,7 @@ import cv2
 import config
 from capture.stream_capture import StreamCapture
 from detection.object_detector import ObjectDetector
-from detection.pose_estimator import PoseEstimator
+from SIRENA.detection.mediapipe_pose_estimator import PoseEstimator
 from capture.drawer import draw_pose_on_frame
 from capture.drawer import draw_detections
 
