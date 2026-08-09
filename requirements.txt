@@ -1,0 +1,6 @@
+opencv-python
+ultralytics
+mediapipe
+fastapi
+uvicorn[standard]
+numpy
