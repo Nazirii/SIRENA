@@ -1,24 +1,29 @@
-"""
-SIRENA - Main Pipeline (tahap: object detection bounding box)
-================================================================
-Langkah saat ini: capture stream -> sampling -> YOLO detect person
--> gambar bounding box untuk preview.
 
-Modul selanjutnya (crop -> MediaPipe pose -> buffer temporal -> TCN,
-lalu clip_buffer + trigger ke API) akan disambung di titik yang ditandai.
 """
-
+SIRENA - Main Pipeline (live cam)
+===================================
+Jalankan file ini langsung (python main.py) -- BUKAN via `uvicorn api.app:app`.
+File ini yang menyalakan FastAPI + pipeline deteksi sekaligus dalam 1 proses:
+pipeline jalan di background thread, FastAPI (async) jalan di main thread.
+"""
+ 
 import time
+import threading
 import cv2
-from api.app import app
-
+import uvicorn
+ 
 import config
 from capture.stream_capture import StreamCapture
+from capture.drawer import draw_detections, draw_pose_on_frame_yolo
 from detection.object_detector import ObjectDetector
-from detection.pose_estimator import PoseEstimator
-from capture.drawer import draw_pose_on_frame
-from capture.drawer import draw_detections
-
+from detection.yolo_pose_estimator import YoloPoseEstimator
+ 
+from api.app import app
+from api import state as api_state
+from api.events_service import send_live_frame, handle_clip_ready
+from buffer.clip_buffer import ClipBuffer
+ 
+ 
 def run_pipeline():
     capture = StreamCapture(config.STREAM_URL, config.QUEUE_MAXSIZE).start()
     detector = ObjectDetector(
@@ -26,83 +31,90 @@ def run_pipeline():
         conf_threshold=config.YOLO_CONF_THRESHOLD,
         target_classes=config.YOLO_TARGET_CLASSES,
     )
-    pose_estimator = PoseEstimator(
-        model_path=config.POSE_MODEL_PATH,
-        num_poses=1,
-        min_detection_confidence=config.POSE_MIN_DETECTION_CONFIDENCE,
+    pose_estimator = YoloPoseEstimator(config.YOLO_POSE_MODEL_PATH, device=0)
+ 
+    clip_buffer = ClipBuffer(
+        buffer_seconds=config.CLIP_BUFFER_SECONDS,
+        sample_fps=config.TARGET_SAMPLE_FPS,
+        pre_event_seconds=config.CLIP_PRE_EVENT_SECONDS,
+        post_event_seconds=config.CLIP_POST_EVENT_SECONDS,
+        output_dir=config.CLIP_TEMP_DIR,
     )
-
+    api_state.clip_buffer = clip_buffer  # supaya bisa dipicu dari /debug/trigger
+ 
     sample_interval = 1.0 / config.TARGET_SAMPLE_FPS
     last_sample_time = 0.0
-
-    # Variabel untuk menyimpan hasil terakhir agar bisa digambar terus-menerus
+ 
     current_detections = []
-    current_poses = [] 
-
-    cv2.namedWindow("SIRENA - object detection preview", cv2.WINDOW_NORMAL)
-    cv2.resizeWindow("SIRENA - object detection preview", 800, 600)
+    current_poses = []  # list of (points_frame, track_id)
+ 
+    if config.SHOW_PREVIEW_WINDOW:
+        cv2.namedWindow("SIRENA preview", cv2.WINDOW_NORMAL)
+ 
     print(f"[SIRENA] Pipeline dimulai. Target sampling: {config.TARGET_SAMPLE_FPS} fps")
-
+ 
     try:
         while True:
             frame = capture.read_latest()
             if frame is None:
                 continue
-
+ 
             now = time.time()
-            
-            # --- 1. PROSES INFERENCE (Jalan pelan misal 15 FPS) ---
+ 
+            # --- 1. INFERENCE (jalan di sampling rate, bukan native fps) ---
             if now - last_sample_time >= sample_interval:
                 last_sample_time = now
-                
-                # Update hasil deteksi terbaru
-                current_detections = detector.detect(frame)
-                current_poses = [] # Kosongkan pose lama
-                
+ 
+                current_detections = detector.detect_and_track(frame)
+ 
+                crops, offsets, valid_dets = [], [], []
                 for det in current_detections:
                     crop, off_x, off_y = detector.crop_with_padding(frame, det.xyxy)
                     if crop.size == 0:
                         continue
-
-                    crop_h, crop_w = crop.shape[:2]
-                    landmarks = pose_estimator.detect(crop)
-                    if landmarks is None:
+                    crops.append(crop)
+                    offsets.append((off_x, off_y))
+                    valid_dets.append(det)
+ 
+                batch_points = pose_estimator.detect_batch(crops)  # 1 batch GPU untuk semua orang
+ 
+                current_poses = []
+                for points, (off_x, off_y), det in zip(batch_points, offsets, valid_dets):
+                    if points is None:
                         continue
-
-                    points = pose_estimator.to_frame_coords(
-                        landmarks, crop_w, crop_h, off_x, off_y
-                    )
-                    current_poses.append(points) # Simpan pose terbaru
-
-                    # ---- TITIK INTEGRASI MODUL SELANJUTNYA ----
-                    # push `points` ke buffer temporal per track_id (untuk TCN)
-                    # + hitung posture classification (Random Forest) dari `points`
-                    # jika buffer penuh -> jalankan TCN + posture + fusion
-                    # jika anomali terkonfirmasi -> clip_buffer.export_clip() + api.register_event()
-                    # --------------------------------------------
-
-            # --- 2. PROSES TAMPILAN/DRAWING (Jalan kencang setiap frame/Smooth) ---
-            # Selalu copy frame asli yang real-time
+                    points_frame = pose_estimator.to_frame_coords(points, off_x, off_y)
+                    current_poses.append((points_frame, det.track_id))
+ 
+                    # ---- TITIK INTEGRASI: TCN + posture classifier + fusion ----
+                    # push points_frame ke buffer temporal per det.track_id
+                    # kalau anomali terkonfirmasi:
+                    #   event_id = f"evt_{int(time.time())}_{det.track_id}"
+                    #   clip_buffer.trigger(event_id, "fall_detected", on_ready=handle_clip_ready)
+                    # --------------------------------------------------------------
+ 
+                # frame ini 1 "sample" -> masuk rolling clip buffer + kirim live preview
+                clip_buffer.push(frame)
+                send_live_frame(frame)
+ 
+            # --- 2. DRAWING (jalan tiap native frame, biar smooth) ---
             annotated = frame.copy()
-            
-            # Gambar bounding box dari memori terakhir
             annotated = draw_detections(annotated, current_detections)
-            
-            # Gambar skeleton/pose dari memori terakhir
-            for points in current_poses:
-                annotated = draw_pose_on_frame(annotated, points)
-
-            # Tampilkan ke layar (sekarang framenya ga di-skip lagi!)
-            cv2.imshow("SIRENA - object detection preview", annotated)
-            
-            if cv2.waitKey(1) & 0xFF == ord("q"):
-                break
-
+            for points_frame, track_id in current_poses:
+                annotated = draw_pose_on_frame_yolo(annotated, points_frame, track_id=track_id)
+ 
+            if config.SHOW_PREVIEW_WINDOW:
+                cv2.imshow("SIRENA preview", annotated)
+                if cv2.waitKey(1) & 0xFF == ord("q"):
+                    break
+ 
     finally:
         capture.stop()
-        cv2.destroyAllWindows()
+        if config.SHOW_PREVIEW_WINDOW:
+            cv2.destroyAllWindows()
         print("[SIRENA] Pipeline dihentikan.")
-
-
-# if __name__ == "__main__":
-#     run_pipeline()
+ 
+ 
+if __name__ == "__main__":
+    threading.Thread(target=run_pipeline, daemon=True).start()
+    uvicorn.run(app, host=config.API_HOST, port=config.API_PORT)
+ 

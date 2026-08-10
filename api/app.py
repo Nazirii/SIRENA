@@ -1,24 +1,41 @@
 """
-FastAPI app - endpoint untuk komunikasi dengan mobile app supervisor.
-
-Untuk tahap ini baru skeleton: endpoint health check + placeholder
-untuk list event dan serve clip video. Logic penyimpanan event
-sesungguhnya (database, dsb) menyusul setelah pipeline deteksi jalan.
+FastAPI app - endpoint untuk komunikasi dengan frontend (web/mobile).
 """
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
 import os
+import shutil
+import uuid
 import asyncio
-import time
-import cv2
-
+import config
+import storage.db as db
 from api.connection_manager import manager
+from api import state
+from api.events_service import handle_clip_ready
 
 app = FastAPI(title="SIRENA API")
 
-# Sementara pakai in-memory list dulu, ganti ke DB (SQLite/Postgres) nanti
-events_store = []
+# Prototipe 1 user, jadi longgar aja -- React (port beda) butuh ini
+# supaya axios/fetch ke endpoint REST nggak diblokir browser.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.on_event("startup")
+def on_startup_db():
+    db.init_db()
+
+
+@app.on_event("startup")
+async def on_startup_loop():
+    # simpan referensi event loop, dipakai pipeline thread buat "loncat" ke async
+    state.main_loop = asyncio.get_event_loop()
 
 
 @app.get("/health")
@@ -28,76 +45,84 @@ def health_check():
 
 @app.get("/events")
 def list_events():
-    """Daftar event anomali yang terdeteksi, untuk ditampilkan di mobile app."""
-    return {"events": events_store}
+    """Event yang SUDAH di-accept, buat list di landing page."""
+    return {"events": db.list_events()}
+
+
+@app.get("/events/{event_id}")
+def get_event(event_id: str):
+    """Metadata detail 1 event, buat halaman detail kejadian."""
+    event = db.get_event(event_id)
+    if event is None:
+        return JSONResponse(status_code=404, content={"error": "event tidak ditemukan"})
+    return event
 
 
 @app.get("/events/{event_id}/clip")
 def get_event_clip(event_id: str):
-    """Serve file video klip (~5 detik) untuk event tertentu."""
-    clip_path = os.path.join("clips", f"{event_id}.mp4")
-    if not os.path.exists(clip_path):
-        return {"error": "clip not found"}
-    return FileResponse(clip_path, media_type="video/mp4")
+    event = db.get_event(event_id)
+    if event is None or not os.path.exists(event["clip_path"]):
+        return JSONResponse(status_code=404, content={"error": "clip tidak ditemukan"})
+    return FileResponse(event["clip_path"], media_type="video/mp4")
 
 
-def register_event(event_id: str, event_type: str, timestamp: float, metadata: dict):
+@app.post("/events/{event_id}/accept")
+def accept_event(event_id: str):
+    """Commit clip temp -> permanent + simpan metadata ke SQLite."""
+    pending = state.pending_events.pop(event_id, None)
+    if pending is None:
+        return JSONResponse(status_code=404, content={"error": "pending event tidak ditemukan"})
+
+    os.makedirs(config.CLIP_OUTPUT_DIR, exist_ok=True)
+    final_path = os.path.join(config.CLIP_OUTPUT_DIR, f"{event_id}.mp4")
+    shutil.move(pending["temp_clip_path"], final_path)
+
+    db.insert_event(
+        event_id=event_id,
+        cctv_id=pending["cctv_id"],
+        event_type=pending["type"],
+        timestamp=pending["timestamp"],
+        clip_path=final_path,
+    )
+    return {"status": "accepted"}
+
+
+@app.post("/events/{event_id}/ignore")
+def ignore_event(event_id: str):
+    """Anggap noise: buang clip temp, nggak masuk DB sama sekali."""
+    pending = state.pending_events.pop(event_id, None)
+    if pending is None:
+        return JSONResponse(status_code=404, content={"error": "pending event tidak ditemukan"})
+
+    if os.path.exists(pending["temp_clip_path"]):
+        os.remove(pending["temp_clip_path"])
+    return {"status": "ignored"}
+
+
+@app.post("/debug/trigger")
+def debug_trigger():
     """
-    Dipanggil dari pipeline deteksi saat anomali terkonfirmasi.
-    Untuk sekarang cuma simpan ke list, belum ada push ke WS di sini
-    (itu dilakukan terpisah lewat manager.send_event, lihat catatan di bawah).
+    Trigger event PALSU -- buat testing alur clip+notif+accept/ignore
+    tanpa perlu nunggu model deteksi anomali (TCN/fusion) selesai dibuat.
+    Hapus/nonaktifkan endpoint ini kalau model asli sudah jalan.
     """
-    events_store.append({
-        "id": event_id,
-        "type": event_type,
-        "timestamp": timestamp,
-        "metadata": metadata,
-    })
+    if state.clip_buffer is None:
+        return JSONResponse(status_code=503, content={"error": "pipeline belum jalan"})
+
+    event_id = f"evt_{uuid.uuid4().hex[:8]}"
+    started = state.clip_buffer.trigger(event_id, "manual_test", on_ready=handle_clip_ready)
+    if not started:
+        return JSONResponse(status_code=409, content={"error": "masih ada event lain diproses"})
+    return {"status": "triggered", "event_id": event_id}
 
 
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
     await manager.connect(websocket)
-    print("[SIRENA] mobile app terkoneksi via WebSocket")
+    print("[SIRENA] frontend terkoneksi via WebSocket")
     try:
         while True:
-            # nggak butuh terima apa-apa dari client untuk sekarang,
-            # ini cuma buat detect kalau koneksi putus
             await websocket.receive_text()
     except WebSocketDisconnect:
         manager.disconnect()
-        print("[SIRENA] mobile app disconnect")
-
-
-# ============================================================
-# DUMMY PRODUCER -- HAPUS/GANTI setelah integrasi pipeline asli.
-# Tujuannya cuma buat validasi WS + ngrok tunnel jalan end-to-end
-# tanpa nunggu pipeline deteksi selesai.
-# ============================================================
-@app.on_event("startup")
-async def start_dummy_producer():
-    asyncio.create_task(_dummy_producer_loop())
-
-
-async def _dummy_producer_loop():
-    cap = cv2.VideoCapture(1)  # ganti ke config.VIDEO_INPUT_PATH kalau mau pakai file
-    last_event_time = 0
-
-    while True:
-        if manager.active_connection is not None:
-            ret, frame = cap.read()
-            if ret:
-                _, buf = cv2.imencode(".jpg", frame)
-                await manager.send_frame(buf.tobytes())
-
-            # kirim event palsu tiap 10 detik, buat test notifikasi
-            now = time.time()
-            if now - last_event_time > 10:
-                last_event_time = now
-                await manager.send_event({
-                    "id": f"evt_{int(now)}",
-                    "type": "fall_detected_dummy",
-                    "timestamp": now,
-                })
-
-        await asyncio.sleep(1 / 30)  # ~8 fps, sesuai TARGET_SAMPLE_FPS
+        print("[SIRENA] frontend disconnect")
