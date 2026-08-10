@@ -10,6 +10,7 @@ lalu clip_buffer + trigger ke API) akan disambung di titik yang ditandai.
 
 import time
 import cv2
+from api.app import app
 
 import config
 from capture.stream_capture import StreamCapture
@@ -103,5 +104,5 @@ def run_pipeline():
         print("[SIRENA] Pipeline dihentikan.")
 
 
-if __name__ == "__main__":
-    run_pipeline()
+# if __name__ == "__main__":
+#     run_pipeline()
