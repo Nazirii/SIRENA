@@ -39,7 +39,7 @@ class YoloPoseEstimator:
             conf = r.keypoints.conf[0].tolist() if r.keypoints.conf is not None else [1.0] * len(xy)
             batch_points.append([{"x": x, "y": y, "conf": c} for (x, y), c in zip(xy, conf)])
 
-        return batverch_points
+        return batch_points
 
     @staticmethod
     def to_frame_coords(points, offset_x, offset_y):
