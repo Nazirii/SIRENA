@@ -49,6 +49,26 @@ class ObjectDetector:
 
         return detections
 
+    def detect_and_track(self, frame):
+        results = self.model.track(
+            frame,
+            persist=True,          # <- penting, biar ID konsisten antar frame
+            conf=self.conf_threshold,
+            classes=self.target_classes,
+            verbose=False,
+        )[0]
+
+        detections = []
+        for box in results.boxes:
+            if box.id is None:      # kadang belum dapat ID di frame pertama
+                continue
+            class_id = int(box.cls[0])
+            xyxy = box.xyxy[0].tolist()
+            confidence = float(box.conf[0])
+            track_id = int(box.id[0])
+            detections.append(Detection(xyxy, confidence, class_id, track_id=track_id))
+
+        return detections
     def crop_with_padding(self, frame, xyxy, padding_ratio=0.15):
         """
         Crop area bounding box dengan sedikit padding, supaya bagian tubuh
